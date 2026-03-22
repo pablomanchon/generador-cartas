@@ -21,6 +21,18 @@ type BatchPngResponse = {
   }>;
 };
 
+type CachedExportPayload = {
+  kind: "cached";
+  id: string;
+  dataUrl: string;
+};
+
+type PendingExportPayload = {
+  kind: "pending";
+  id: string;
+  html: string;
+};
+
 function sleep(ms: number) {
   return new Promise<void>((r) => setTimeout(r, ms));
 }
@@ -130,10 +142,13 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
 
   const total = useMemo(() => picks.reduce((acc, p) => acc + p.qty, 0), [picks]);
 
-  async function buildExportPayload(model: CardModel) {
+  async function buildExportPayload(
+    model: CardModel
+  ): Promise<CachedExportPayload | PendingExportPayload> {
     const cached = await getExportDataUrl(model.id);
     if (cached) {
       return {
+        kind: "cached",
         id: model.id,
         dataUrl: cached,
       };
@@ -156,6 +171,7 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
     if (!node) throw new Error("hiddenCardRef está null.");
 
     return {
+      kind: "pending",
       id: model.id,
       html: node.outerHTML,
     };
@@ -167,12 +183,12 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
 
     for (const model of models) {
       const payload = await buildExportPayload(model);
-      if ("dataUrl" in payload) {
+      if (payload.kind === "cached") {
         exportMap.set(model.id, payload.dataUrl);
         continue;
       }
 
-      pendingPayload.push(payload);
+      pendingPayload.push({ id: payload.id, html: payload.html });
     }
 
     if (pendingPayload.length === 0) return exportMap;
