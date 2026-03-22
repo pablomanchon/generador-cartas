@@ -67,6 +67,38 @@ async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
   return await res.blob();
 }
 
+
+const MAX_PNG_BATCH_ITEMS = 2;
+const MAX_PNG_BATCH_CHARS = 350_000;
+
+function chunkPendingPayload(items: Array<{ id: string; html: string }>) {
+  const chunks: Array<Array<{ id: string; html: string }>> = [];
+  let currentChunk: Array<{ id: string; html: string }> = [];
+  let currentChars = 0;
+
+  for (const item of items) {
+    const itemChars = item.html.length;
+    const wouldOverflow =
+      currentChunk.length >= MAX_PNG_BATCH_ITEMS ||
+      (currentChunk.length > 0 && currentChars + itemChars > MAX_PNG_BATCH_CHARS);
+
+    if (wouldOverflow) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentChars = 0;
+    }
+
+    currentChunk.push(item);
+    currentChars += itemChars;
+  }
+
+  if (currentChunk.length > 0) {
+    chunks.push(currentChunk);
+  }
+
+  return chunks;
+}
+
 export function Gallery({ items, onLoad, onDelete }: Props) {
   const [qtyById, setQtyById] = useState<Record<string, number>>({});
   const [isBuildingPdf, setIsBuildingPdf] = useState(false);
@@ -193,26 +225,30 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
 
     if (pendingPayload.length === 0) return exportMap;
 
-    const res = await fetch("/api/png", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        items: pendingPayload,
-        width: 1000,
-        height: 1680,
-        deviceScaleFactor: 2,
-        transparent: false,
-      }),
-    });
+    const payloadChunks = chunkPendingPayload(pendingPayload);
 
-    if (!res.ok) throw new Error(await res.text());
+    for (const chunk of payloadChunks) {
+      const res = await fetch("/api/png", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items: chunk,
+          width: 1000,
+          height: 1680,
+          deviceScaleFactor: 2,
+          transparent: false,
+        }),
+      });
 
-    const data = (await res.json()) as BatchPngResponse;
+      if (!res.ok) throw new Error(await res.text());
 
-    for (const item of data.items) {
-      const dataUrl = `data:image/png;base64,${item.pngBase64}`;
-      exportMap.set(item.id, dataUrl);
-      await setExportBlob(item.id, await dataUrlToBlob(dataUrl));
+      const data = (await res.json()) as BatchPngResponse;
+
+      for (const item of data.items) {
+        const dataUrl = `data:image/png;base64,${item.pngBase64}`;
+        exportMap.set(item.id, dataUrl);
+        await setExportBlob(item.id, await dataUrlToBlob(dataUrl));
+      }
     }
 
     return exportMap;
