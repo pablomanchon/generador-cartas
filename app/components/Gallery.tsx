@@ -6,7 +6,7 @@ import type { CardModel } from "./card/types";
 import { CardCanvas } from "./card/CardCanvas";
 import { getImage, blobToDataURL } from "./card/imageStore";
 import { HiddenCardRenderer } from "./card/HiddenCardRenderer";
-import { getExportDataUrl, setExportBlob } from "../storage/exportCache";
+import { getExportBlob, setExportBlob } from "../storage/exportCache";
 
 type Props = {
   items: CardModel[];
@@ -24,7 +24,6 @@ type BatchPngResponse = {
 type CachedExportPayload = {
   kind: "cached";
   id: string;
-  dataUrl: string;
 };
 
 type PendingExportPayload = {
@@ -67,6 +66,12 @@ async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
   return await res.blob();
 }
 
+
+async function getCachedExportDataUrl(modelId: string) {
+  const blob = await getExportBlob(modelId);
+  if (!blob) return null;
+  return await blobToDataURL(blob);
+}
 
 const MAX_PNG_BATCH_ITEMS = 2;
 const MAX_PNG_BATCH_CHARS = 350_000;
@@ -177,12 +182,11 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
   async function buildExportPayload(
     model: CardModel
   ): Promise<CachedExportPayload | PendingExportPayload> {
-    const cached = await getExportDataUrl(model.id);
+    const cached = await getExportBlob(model.id);
     if (cached) {
       return {
         kind: "cached",
         id: model.id,
-        dataUrl: cached,
       };
     }
 
@@ -210,20 +214,16 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
   }
 
   async function ensureExports(models: CardModel[]) {
-    const exportMap = new Map<string, string>();
     const pendingPayload: Array<{ id: string; html: string }> = [];
 
     for (const model of models) {
       const payload = await buildExportPayload(model);
       if (payload.kind === "cached") {
-        exportMap.set(model.id, payload.dataUrl);
         continue;
       }
 
       pendingPayload.push({ id: payload.id, html: payload.html });
     }
-
-    if (pendingPayload.length === 0) return exportMap;
 
     const payloadChunks = chunkPendingPayload(pendingPayload);
 
@@ -246,9 +246,21 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
 
       for (const item of data.items) {
         const dataUrl = `data:image/png;base64,${item.pngBase64}`;
-        exportMap.set(item.id, dataUrl);
         await setExportBlob(item.id, await dataUrlToBlob(dataUrl));
       }
+    }
+
+    const exportMap = new Map<string, string>();
+
+    for (const model of models) {
+      const cachedDataUrl = await getCachedExportDataUrl(model.id);
+      if (!cachedDataUrl) {
+        throw new Error(
+          `No se encontró el export cacheado de "${model.title || model.id}".`
+        );
+      }
+
+      exportMap.set(model.id, cachedDataUrl);
     }
 
     return exportMap;
@@ -300,7 +312,7 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
         for (let slot = 0; slot < perPage && idx < queue.length; slot++, idx++) {
           const model = queue[idx];
 
-          const imgData = exportMap.get(model.id) ?? (await getExportDataUrl(model.id));
+          const imgData = exportMap.get(model.id);
           if (!imgData) {
             throw new Error(
               `No se encontró el export cacheado de "${model.title || model.id}".`
