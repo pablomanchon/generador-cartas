@@ -14,6 +14,13 @@ type Props = {
   onDelete: (id: string) => void;
 };
 
+type BatchPngResponse = {
+  items: Array<{
+    id: string;
+    pngBase64: string;
+  }>;
+};
+
 function sleep(ms: number) {
   return new Promise<void>((r) => setTimeout(r, ms));
 }
@@ -41,6 +48,11 @@ function addCropMarks(
 
   pdf.line(x + w, y + h, x + w + len, y + h);
   pdf.line(x + w, y + h, x + w, y + h + len);
+}
+
+async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
+  const res = await fetch(dataUrl);
+  return await res.blob();
 }
 
 export function Gallery({ items, onLoad, onDelete }: Props) {
@@ -118,9 +130,14 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
 
   const total = useMemo(() => picks.reduce((acc, p) => acc + p.qty, 0), [picks]);
 
-  async function ensureExport(model: CardModel) {
+  async function buildExportPayload(model: CardModel) {
     const cached = await getExportDataUrl(model.id);
-    if (cached) return cached;
+    if (cached) {
+      return {
+        id: model.id,
+        dataUrl: cached,
+      };
+    }
 
     let exportUrl: string | null = null;
     if (model.imageKey) {
@@ -138,13 +155,33 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
     const node = hiddenCardRef.current;
     if (!node) throw new Error("hiddenCardRef está null.");
 
-    const html = node.outerHTML;
+    return {
+      id: model.id,
+      html: node.outerHTML,
+    };
+  }
+
+  async function ensureExports(models: CardModel[]) {
+    const exportMap = new Map<string, string>();
+    const pendingPayload: Array<{ id: string; html: string }> = [];
+
+    for (const model of models) {
+      const payload = await buildExportPayload(model);
+      if ("dataUrl" in payload) {
+        exportMap.set(model.id, payload.dataUrl);
+        continue;
+      }
+
+      pendingPayload.push(payload);
+    }
+
+    if (pendingPayload.length === 0) return exportMap;
 
     const res = await fetch("/api/png", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        html,
+        items: pendingPayload,
         width: 1000,
         height: 1680,
         deviceScaleFactor: 2,
@@ -154,11 +191,15 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
 
     if (!res.ok) throw new Error(await res.text());
 
-    const pngBlob = await res.blob();
+    const data = (await res.json()) as BatchPngResponse;
 
-    await setExportBlob(model.id, pngBlob);
+    for (const item of data.items) {
+      const dataUrl = `data:image/png;base64,${item.pngBase64}`;
+      exportMap.set(item.id, dataUrl);
+      await setExportBlob(item.id, await dataUrlToBlob(dataUrl));
+    }
 
-    return await blobToDataURL(pngBlob);
+    return exportMap;
   }
 
   async function handleGeneratePdf() {
@@ -175,12 +216,7 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
         new Map(picks.map((p) => [p.model.id, p.model])).values()
       );
 
-      const exportMap = new Map<string, string>();
-
-      for (const model of uniqueModels) {
-        const dataUrl = await ensureExport(model);
-        exportMap.set(model.id, dataUrl);
-      }
+      const exportMap = await ensureExports(uniqueModels);
 
       const cardWidthMm = 63;
       const cardHeightMm = 94;
@@ -258,6 +294,7 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
       <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-3">
           <h2 className="text-lg font-semibold">Galería</h2>
+
           <span className="text-xs opacity-70">{items.length} guardadas</span>
           <span className="text-xs opacity-70">•</span>
           <span className="text-xs font-medium">Total a imprimir: {total}</span>
@@ -383,7 +420,7 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
                   className="mt-3 w-full rounded-xl border border-foreground/20 bg-foreground/5 px-3 py-2 text-xs hover:bg-foreground/10"
                   onClick={async () => {
                     try {
-                      await ensureExport(m);
+                      await ensureExports([m]);
                       alert("Export guardado ✅");
                     } catch (e: any) {
                       alert(e?.message ?? "Error exportando");
