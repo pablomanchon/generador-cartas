@@ -1,15 +1,24 @@
 import { NextResponse } from "next/server";
+import type { Browser } from "puppeteer";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-type Body = {
+type ExportItem = {
+  id: string;
   html: string;
+};
+
+type Body = {
+  html?: string;
+  items?: ExportItem[];
   width?: number;
   height?: number;
   deviceScaleFactor?: number;
   transparent?: boolean;
 };
+
+let browserPromise: Promise<Browser> | null = null;
 
 function wrapHtml(inner: string) {
   return `<!doctype html>
@@ -33,7 +42,7 @@ function wrapHtml(inner: string) {
 </html>`;
 }
 
-async function launchBrowser() {
+async function launchBrowser(): Promise<Browser> {
   // En Vercel: puppeteer-core + chromium-min
   if (process.env.VERCEL) {
     const puppeteer = (await import("puppeteer-core")).default;
@@ -46,7 +55,7 @@ async function launchBrowser() {
       args: [...chromium.args, "--no-sandbox", "--disable-setuid-sandbox"],
       executablePath,
       headless: true,
-    });
+    }) as Promise<Browser>;
   }
 
   // En local: puppeteer completo (más simple)
@@ -57,13 +66,94 @@ async function launchBrowser() {
   });
 }
 
+async function getBrowser() {
+  if (!browserPromise) {
+    browserPromise = launchBrowser().catch((error) => {
+      browserPromise = null;
+      throw error;
+    });
+  }
+
+  return await browserPromise;
+}
+
+async function renderPngBase64(
+  html: string,
+  options: {
+    width: number;
+    height: number;
+    deviceScaleFactor: number;
+    transparent: boolean;
+  }
+) {
+  const browser = await getBrowser();
+  const page = await browser.newPage();
+
+  try {
+    await page.setViewport({
+      width: options.width,
+      height: options.height,
+      deviceScaleFactor: options.deviceScaleFactor,
+    });
+
+    await page.setContent(wrapHtml(html), {
+      waitUntil: "domcontentloaded",
+      timeout: 30_000,
+    });
+
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 200)));
+
+    await page.evaluate(async () => {
+      // @ts-ignore
+      if (document.fonts?.ready) {
+        // @ts-ignore
+        await document.fonts.ready;
+      }
+    });
+
+    await page.waitForFunction(
+      () => {
+        const imgs = Array.from(
+          document.querySelectorAll<HTMLImageElement>("#card-export img")
+        );
+        if (imgs.length === 0) return true;
+        return imgs.every((img) => img.complete && img.naturalWidth > 0);
+      },
+      { timeout: 30_000 }
+    );
+
+    const el = await page.$("#card-export");
+    if (!el) {
+      throw new Error("No se encontró #card-export en el HTML enviado");
+    }
+
+    const png = await el.screenshot({
+      type: "png",
+      omitBackground: options.transparent,
+      encoding: "base64",
+    });
+
+    return png;
+  } finally {
+    await page.close();
+  }
+}
+
 export async function POST(req: Request) {
   try {
     const body = (await req.json()) as Body;
 
-    const html = body.html;
-    if (!html || typeof html !== "string") {
-      return NextResponse.json({ error: "Falta 'html' (string)" }, { status: 400 });
+    const items = Array.isArray(body.items)
+      ? body.items
+      : body.html
+        ? [{ id: "single", html: body.html }]
+        : [];
+
+    if (items.length === 0 || items.some((item) => !item.html || typeof item.html !== "string")) {
+      return NextResponse.json(
+        { error: "Falta 'items' con HTML válido o 'html' (string)" },
+        { status: 400 }
+      );
     }
 
     const width = Number(body.width ?? 1000);
@@ -71,62 +161,32 @@ export async function POST(req: Request) {
     const deviceScaleFactor = Number(body.deviceScaleFactor ?? 2);
     const transparent = Boolean(body.transparent ?? false);
 
-    const browser = await launchBrowser();
+    const renderedItems = [] as Array<{ id: string; pngBase64: string }>;
 
-    try {
-      const page = await browser.newPage();
-      await page.setViewport({ width, height, deviceScaleFactor });
-
-      // 👇 OJO: networkidle0 a veces cuelga con tailwind CDN
-      await page.setContent(wrapHtml(html), {
-        waitUntil: "domcontentloaded",
-        timeout: 30_000,
+    for (const item of items) {
+      const pngBase64 = await renderPngBase64(item.html, {
+        width,
+        height,
+        deviceScaleFactor,
+        transparent,
       });
 
-      // esperar un cachito a que tailwind CDN aplique estilos
-      await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 200)));
+      renderedItems.push({ id: item.id, pngBase64 });
+    }
 
-      // ✅ esperar fuentes
-      await page.evaluate(async () => {
-        // @ts-ignore
-        if (document.fonts?.ready) {
-          // @ts-ignore
-          await document.fonts.ready;
-        }
-      });
-
-      // ✅ esperar imágenes dentro de #card-export
-      await page.waitForFunction(() => {
-        const imgs = Array.from(document.querySelectorAll<HTMLImageElement>("#card-export img"));
-        if (imgs.length === 0) return true;
-        return imgs.every((img) => img.complete && img.naturalWidth > 0);
-      }, { timeout: 30_000 });
-
-      const el = await page.$("#card-export");
-      if (!el) {
-        return NextResponse.json(
-          { error: "No se encontró #card-export en el HTML enviado" },
-          { status: 400 }
-        );
-      }
-
-      const png = await el.screenshot({
-        type: "png",
-        omitBackground: transparent,
-      });
-
-      return new NextResponse(Buffer.from(png), {
+    if (body.html && !body.items) {
+      const first = renderedItems[0];
+      return new NextResponse(Buffer.from(first.pngBase64, "base64"), {
         status: 200,
         headers: {
           "Content-Type": "image/png",
           "Cache-Control": "no-store",
         },
       });
-    } finally {
-      await browser.close();
     }
+
+    return NextResponse.json({ items: renderedItems }, { status: 200 });
   } catch (e: any) {
-    // 👇 Esto te muestra el error REAL en el cliente
     return NextResponse.json(
       {
         error: "Error en /api/png",

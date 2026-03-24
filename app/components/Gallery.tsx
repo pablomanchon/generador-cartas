@@ -6,12 +6,30 @@ import type { CardModel } from "./card/types";
 import { CardCanvas } from "./card/CardCanvas";
 import { getImage, blobToDataURL } from "./card/imageStore";
 import { HiddenCardRenderer } from "./card/HiddenCardRenderer";
-import { getExportDataUrl, setExportBlob } from "../storage/exportCache";
+import { getExportBlob, setExportBlob } from "../storage/exportCache";
 
 type Props = {
   items: CardModel[];
   onLoad: (m: CardModel) => void;
   onDelete: (id: string) => void;
+};
+
+type BatchPngResponse = {
+  items: Array<{
+    id: string;
+    pngBase64: string;
+  }>;
+};
+
+type CachedExportPayload = {
+  kind: "cached";
+  id: string;
+};
+
+type PendingExportPayload = {
+  kind: "pending";
+  id: string;
+  html: string;
 };
 
 function sleep(ms: number) {
@@ -41,6 +59,49 @@ function addCropMarks(
 
   pdf.line(x + w, y + h, x + w + len, y + h);
   pdf.line(x + w, y + h, x + w, y + h + len);
+}
+
+async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
+  const res = await fetch(dataUrl);
+  return await res.blob();
+}
+
+
+async function getCachedExportDataUrl(modelId: string) {
+  const blob = await getExportBlob(modelId);
+  if (!blob) return null;
+  return await blobToDataURL(blob);
+}
+
+const MAX_PNG_BATCH_ITEMS = 2;
+const MAX_PNG_BATCH_CHARS = 350_000;
+
+function chunkPendingPayload(items: Array<{ id: string; html: string }>) {
+  const chunks: Array<Array<{ id: string; html: string }>> = [];
+  let currentChunk: Array<{ id: string; html: string }> = [];
+  let currentChars = 0;
+
+  for (const item of items) {
+    const itemChars = item.html.length;
+    const wouldOverflow =
+      currentChunk.length >= MAX_PNG_BATCH_ITEMS ||
+      (currentChunk.length > 0 && currentChars + itemChars > MAX_PNG_BATCH_CHARS);
+
+    if (wouldOverflow) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentChars = 0;
+    }
+
+    currentChunk.push(item);
+    currentChars += itemChars;
+  }
+
+  if (currentChunk.length > 0) {
+    chunks.push(currentChunk);
+  }
+
+  return chunks;
 }
 
 export function Gallery({ items, onLoad, onDelete }: Props) {
@@ -118,9 +179,16 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
 
   const total = useMemo(() => picks.reduce((acc, p) => acc + p.qty, 0), [picks]);
 
-  async function ensureExport(model: CardModel) {
-    const cached = await getExportDataUrl(model.id);
-    if (cached) return cached;
+  async function buildExportPayload(
+    model: CardModel
+  ): Promise<CachedExportPayload | PendingExportPayload> {
+    const cached = await getExportBlob(model.id);
+    if (cached) {
+      return {
+        kind: "cached",
+        id: model.id,
+      };
+    }
 
     let exportUrl: string | null = null;
     if (model.imageKey) {
@@ -138,27 +206,64 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
     const node = hiddenCardRef.current;
     if (!node) throw new Error("hiddenCardRef está null.");
 
-    const html = node.outerHTML;
+    return {
+      kind: "pending",
+      id: model.id,
+      html: node.outerHTML,
+    };
+  }
 
-    const res = await fetch("/api/png", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        html,
-        width: 1000,
-        height: 1680,
-        deviceScaleFactor: 2,
-        transparent: false,
-      }),
-    });
+  async function ensureExports(models: CardModel[]) {
+    const pendingPayload: Array<{ id: string; html: string }> = [];
 
-    if (!res.ok) throw new Error(await res.text());
+    for (const model of models) {
+      const payload = await buildExportPayload(model);
+      if (payload.kind === "cached") {
+        continue;
+      }
 
-    const pngBlob = await res.blob();
+      pendingPayload.push({ id: payload.id, html: payload.html });
+    }
 
-    await setExportBlob(model.id, pngBlob);
+    const payloadChunks = chunkPendingPayload(pendingPayload);
 
-    return await blobToDataURL(pngBlob);
+    for (const chunk of payloadChunks) {
+      const res = await fetch("/api/png", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items: chunk,
+          width: 1000,
+          height: 1680,
+          deviceScaleFactor: 2,
+          transparent: false,
+        }),
+      });
+
+      if (!res.ok) throw new Error(await res.text());
+
+      const data = (await res.json()) as BatchPngResponse;
+
+      for (const item of data.items) {
+        const dataUrl = `data:image/png;base64,${item.pngBase64}`;
+        await setExportBlob(item.id, await dataUrlToBlob(dataUrl));
+      }
+    }
+
+    const exportMap = new Map<string, string>();
+
+    for (const model of models) {
+      const cachedDataUrl = await getCachedExportDataUrl(model.id);
+      if (!cachedDataUrl) {
+        throw new Error(
+          `No se encontró el export cacheado de "${model.title || model.id}".`
+        );
+      }
+
+      exportMap.set(model.id, cachedDataUrl);
+    }
+
+    return exportMap;
   }
 
   async function handleGeneratePdf() {
@@ -175,12 +280,7 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
         new Map(picks.map((p) => [p.model.id, p.model])).values()
       );
 
-      const exportMap = new Map<string, string>();
-
-      for (const model of uniqueModels) {
-        const dataUrl = await ensureExport(model);
-        exportMap.set(model.id, dataUrl);
-      }
+      const exportMap = await ensureExports(uniqueModels);
 
       const cardWidthMm = 63;
       const cardHeightMm = 94;
@@ -212,7 +312,7 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
         for (let slot = 0; slot < perPage && idx < queue.length; slot++, idx++) {
           const model = queue[idx];
 
-          const imgData = exportMap.get(model.id) ?? (await getExportDataUrl(model.id));
+          const imgData = exportMap.get(model.id);
           if (!imgData) {
             throw new Error(
               `No se encontró el export cacheado de "${model.title || model.id}".`
@@ -258,6 +358,7 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
       <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-3">
           <h2 className="text-lg font-semibold">Galería</h2>
+
           <span className="text-xs opacity-70">{items.length} guardadas</span>
           <span className="text-xs opacity-70">•</span>
           <span className="text-xs font-medium">Total a imprimir: {total}</span>
@@ -383,7 +484,7 @@ export function Gallery({ items, onLoad, onDelete }: Props) {
                   className="mt-3 w-full rounded-xl border border-foreground/20 bg-foreground/5 px-3 py-2 text-xs hover:bg-foreground/10"
                   onClick={async () => {
                     try {
-                      await ensureExport(m);
+                      await ensureExports([m]);
                       alert("Export guardado ✅");
                     } catch (e: any) {
                       alert(e?.message ?? "Error exportando");
